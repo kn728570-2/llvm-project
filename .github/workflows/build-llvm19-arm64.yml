@@ -1,16 +1,23 @@
-name: LLVM 19.1.7 ARM64 closure
+name: LLVM ARM64 closure
 
 # Explicit dispatch only. No private sources, credentials, or automatic pin updates.
 on:
   workflow_dispatch:
     inputs:
+      llvm_version:
+        description: LLVM source release (22.1.8 forward baseline; 19.1.7 historical)
+        type: choice
+        options:
+          - '22.1.8'
+          - '19.1.7'
+        default: '22.1.8'
       targets:
         description: LLVM backend inventory (all for general-purpose builds)
         type: choice
         options:
           - all
           - AArch64
-        default: all
+        default: AArch64
       publish:
         description: Publish a uniquely tagged prerelease with the attested closure
         type: boolean
@@ -19,7 +26,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: llvm19-arm64-closure
+  group: llvm-arm64-closure-${{ inputs.llvm_version }}-${{ inputs.targets }}
   cancel-in-progress: false
 
 jobs:
@@ -37,14 +44,25 @@ jobs:
       run:
         shell: bash
     env:
-      LLVM_SOURCE_SHA: cd708029e0b2869e80abe31ddb175f7c35361f90
-      LLVM_VERSION: 19.1.7
+      LLVM_VERSION: ${{ inputs.llvm_version }}
       LLVM_TARGETS: ${{ inputs.targets }}
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 1G
       CCACHE_COMPRESS: "true"
 
     steps:
+      - name: Select immutable upstream source
+        id: source
+        run: |
+          set -euo pipefail
+          case "$LLVM_VERSION" in
+            22.1.8) sha=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1 ;;
+            19.1.7) sha=cd708029e0b2869e80abe31ddb175f7c35361f90 ;;
+            *) echo "Unknown LLVM release: $LLVM_VERSION"; exit 2 ;;
+          esac
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "LLVM_SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+
       - name: Prepare native Debian build environment
         run: |
           set -euo pipefail
@@ -64,7 +82,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: llvm/llvm-project
-          ref: cd708029e0b2869e80abe31ddb175f7c35361f90
+          ref: ${{ steps.source.outputs.sha }}
           path: src
           fetch-depth: 1
           persist-credentials: false
@@ -77,9 +95,9 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .ccache
-          key: llvm19-arm64-debian13-v1-${{ inputs.targets }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: llvm-arm64-debian13-v2-${{ steps.source.outputs.sha }}-${{ inputs.targets }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            llvm19-arm64-debian13-v1-${{ inputs.targets }}-
+            llvm-arm64-debian13-v2-${{ steps.source.outputs.sha }}-${{ inputs.targets }}-
 
       - name: Configure and build LLVM
         run: |
@@ -180,7 +198,7 @@ jobs:
             find . -type f ! -path './SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
-          archive="llvm-19.1.7-linux-arm64-debian13-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.zst"
+          archive="llvm-$LLVM_VERSION-linux-arm64-debian13-$LLVM_TARGETS-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.zst"
           tar -C "$prefix" -cf - . | zstd -T2 -6 -o "dist/$archive"
           (cd dist && sha256sum "$archive" > "$archive.sha256")
           # GitHub release assets have a per-file 2 GiB limit.
@@ -201,11 +219,11 @@ jobs:
           ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
           set -euo pipefail
-          tag="llvm19-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="llvm-$LLVM_VERSION-arm64-$LLVM_TARGETS-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           cp "$ATTESTATION_BUNDLE" "dist/$LLVM_ARCHIVE.attestation.jsonl"
           gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "LLVM 19.1.7 ARM64 candidate ($GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT)" \
+            --title "LLVM $LLVM_VERSION ARM64 candidate ($GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT)" \
             --prerelease \
             --notes "Upstream source: $LLVM_SOURCE_SHA. Targets: $LLVM_TARGETS. libLLVM.so SHA-256: $LIBLLVM_SHA256. Hosted JIT smoke passed. Native target-host ABI and functional qualification required before adoption." \
             "dist/$LLVM_ARCHIVE" "dist/$LLVM_ARCHIVE.sha256" \
