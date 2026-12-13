@@ -1,0 +1,218 @@
+name: LLVM 19.1.7 ARM64 closure
+
+# Explicit dispatch only. No private sources, credentials, or automatic pin updates.
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: LLVM backend inventory (all for general-purpose builds)
+        type: choice
+        options:
+          - all
+          - AArch64
+        default: all
+      publish:
+        description: Publish a uniquely tagged prerelease with the attested closure
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: llvm19-arm64-closure
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'kn728570-2/llvm-project'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    container:
+      image: debian:13-slim
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      LLVM_SOURCE_SHA: cd708029e0b2869e80abe31ddb175f7c35361f90
+      LLVM_VERSION: 19.1.7
+      LLVM_TARGETS: ${{ inputs.targets }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+
+    steps:
+      - name: Prepare native Debian build environment
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential cmake ninja-build python3 \
+            ccache lld binutils zlib1g-dev libzstd-dev libxml2-dev \
+            libedit-dev libffi-dev libncurses-dev libcurl4-openssl-dev \
+            xz-utils zstd tar gh
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          df -h .
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
+
+      - name: Checkout exact public LLVM source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: llvm/llvm-project
+          ref: cd708029e0b2869e80abe31ddb175f7c35361f90
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            llvm
+            cmake
+            third-party
+
+      - name: Restore compilation cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .ccache
+          key: llvm19-arm64-debian13-v1-${{ inputs.targets }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            llvm19-arm64-debian13-v1-${{ inputs.targets }}-
+
+      - name: Configure and build LLVM
+        run: |
+          set -euo pipefail
+          test "$(git -C src rev-parse HEAD)" = "$LLVM_SOURCE_SHA"
+          case "$LLVM_TARGETS" in all|AArch64) ;; *) exit 2 ;; esac
+          mkdir -p "$CCACHE_DIR" dist
+          prefix="$GITHUB_WORKSPACE/closure"
+          # Upstream candidate recipe, not a claim of byte-identical Debian
+          # packaging. Keep generic ARMv8-A code generation; never use -march=native.
+          cmake -S src/llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_C_FLAGS=-march=armv8-a -mtune=generic" \
+            "-DCMAKE_CXX_FLAGS=-march=armv8-a -mtune=generic" \
+            '-DCMAKE_INSTALL_RPATH=$ORIGIN;$ORIGIN/../lib;$ORIGIN/runtime-deps;$ORIGIN/../runtime-deps' \
+            -DLLVM_TARGETS_TO_BUILD="$LLVM_TARGETS" \
+            -DLLVM_TARGET_ARCH=AArch64 \
+            -DLLVM_BUILD_LLVM_DYLIB=ON \
+            -DLLVM_LINK_LLVM_DYLIB=ON \
+            -DLLVM_DYLIB_COMPONENTS=all \
+            -DLLVM_ENABLE_RTTI=ON -DLLVM_ENABLE_EH=ON \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_ENABLE_PROJECTS= -DLLVM_ENABLE_RUNTIMES= \
+            -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+            -DLLVM_ENABLE_ZLIB=ON -DLLVM_ENABLE_ZSTD=ON \
+            -DLLVM_USE_LINKER=lld -DLLVM_PARALLEL_LINK_JOBS=1 \
+            2>&1 | tee dist/configure.log
+          cmake --build build --parallel 4 2>&1 | tee dist/build.log
+          cmake --install build --strip 2>&1 | tee dist/install.log
+          ccache --show-stats
+          df -h .
+
+      - name: Verify installation and package dependency closure
+        run: |
+          set -euo pipefail
+          prefix="$GITHUB_WORKSPACE/closure"
+          mkdir -p "$prefix/provenance" "$prefix/runtime-deps"
+          cp build/CMakeCache.txt "$prefix/provenance/CMakeCache.txt"
+          cp dist/configure.log "$prefix/provenance/configure.log"
+          cp src/llvm/LICENSE.TXT "$prefix/LICENSE.TXT"
+          dpkg-query -W -f='${binary:Package}\t${Version}\n' > "$prefix/provenance/packages.tsv"
+          {
+            printf 'source_repository=https://github.com/llvm/llvm-project\nsource_commit=%s\nversion=%s\nrequested_targets=%s\n' "$LLVM_SOURCE_SHA" "$LLVM_VERSION" "$LLVM_TARGETS"
+            printf 'workflow_commit=%s\nrun_id=%s\nrun_attempt=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            uname -a
+            cat /etc/os-release
+            gcc --version
+            cmake --version
+            ldd --version
+          } > "$prefix/provenance/build-identity.txt"
+          test -f "$prefix/lib/libLLVM.so"
+          readelf -h "$prefix/lib/libLLVM.so" | tee "$prefix/provenance/elf-header.txt"
+          grep -q 'AArch64' "$prefix/provenance/elf-header.txt"
+          readelf -d "$prefix/lib/libLLVM.so" > "$prefix/provenance/elf-dynamic.txt"
+          readelf --version-info "$prefix/lib/libLLVM.so" > "$prefix/provenance/elf-symbol-versions.txt"
+
+          # Capture dependencies of the shared library and installed ELF tools.
+          # Do not ship a foreign loader/glibc: those remain host ABI prerequisites.
+          export LD_LIBRARY_PATH="$prefix/lib"
+          : > "$prefix/provenance/ldd.txt"
+          for f in "$prefix/lib/libLLVM.so" "$prefix"/bin/*; do
+            [[ -f "$f" ]] || continue
+            readelf -h "$f" >/dev/null 2>&1 || continue
+            printf '\n=== %s ===\n' "${f#"$prefix/"}" >> "$prefix/provenance/ldd.txt"
+            ldd "$f" >> "$prefix/provenance/ldd.txt"
+          done
+          if grep -q 'not found' "$prefix/provenance/ldd.txt"; then
+            echo "Unresolved dynamic dependency"; exit 1
+          fi
+          awk '/=> \/[^ ]+/ {print $3}' "$prefix/provenance/ldd.txt" | sort -u |
+            while IFS= read -r dep; do
+              case "$dep" in "$prefix"/*) continue ;; esac
+              name="$(basename "$dep")"
+              case "$name" in
+                libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|ld-linux*) continue ;;
+              esac
+              if [[ -e "$prefix/runtime-deps/$name" ]]; then
+                cmp "$dep" "$prefix/runtime-deps/$name"
+              else
+                cp -L "$dep" "$prefix/runtime-deps/$name"
+              fi
+            done
+          export LD_LIBRARY_PATH="$prefix/lib:$prefix/runtime-deps"
+          test "$("$prefix/bin/llvm-config" --version)" = "$LLVM_VERSION"
+          "$prefix/bin/llvm-config" --targets-built | tee "$prefix/provenance/targets-built.txt"
+          grep -qw AArch64 "$prefix/provenance/targets-built.txt"
+          "$prefix/bin/llvm-config" --link-shared --libs core orcjit native > "$prefix/provenance/jit-link-flags.txt"
+          printf 'define i32 @main() { ret i32 0 }\n' > "$prefix/provenance/smoke.ll"
+          "$prefix/bin/lli" "$prefix/provenance/smoke.ll"
+          sha256sum "$prefix/lib/libLLVM.so" | awk '{print $1}' > "$prefix/provenance/libLLVM.sha256"
+          (
+            cd "$prefix"
+            find . -type f ! -path './SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          archive="llvm-19.1.7-linux-arm64-debian13-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.zst"
+          tar -C "$prefix" -cf - . | zstd -T2 -6 -o "dist/$archive"
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          # GitHub release assets have a per-file 2 GiB limit.
+          test "$(stat -c %s "dist/$archive")" -lt 2147483648
+          echo "LLVM_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "LIBLLVM_SHA256=$(cat "$prefix/provenance/libLLVM.sha256")" >> "$GITHUB_ENV"
+
+      - name: Attest closure archive
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/${{ env.LLVM_ARCHIVE }}
+
+      - name: Publish release assets
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          tag="llvm19-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cp "$ATTESTATION_BUNDLE" "dist/$LLVM_ARCHIVE.attestation.jsonl"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "LLVM 19.1.7 ARM64 candidate ($GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT)" \
+            --prerelease \
+            --notes "Upstream source: $LLVM_SOURCE_SHA. Targets: $LLVM_TARGETS. libLLVM.so SHA-256: $LIBLLVM_SHA256. Hosted JIT smoke passed. Native target-host ABI and functional qualification required before adoption." \
+            "dist/$LLVM_ARCHIVE" "dist/$LLVM_ARCHIVE.sha256" \
+            "dist/$LLVM_ARCHIVE.attestation.jsonl"
+          {
+            echo "### Published LLVM candidate"
+            echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"
+            echo "libLLVM.so SHA-256: `$LIBLLVM_SHA256`"
+            echo "Archive SHA-256: $(cat "dist/$LLVM_ARCHIVE.sha256")"
+          } >> "$GITHUB_STEP_SUMMARY"
